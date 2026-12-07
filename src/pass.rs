@@ -198,6 +198,9 @@ impl PasswordStore {
                 .await?;
 
             file.write_all(&output.stdout).await?;
+            // tokio finishes the write in the background; wait for it so a
+            // read right after this returns sees the whole file.
+            file.flush().await?;
 
             Ok(())
         } else {
