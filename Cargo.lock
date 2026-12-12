@@ -719,6 +719,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "memsafe"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f22600580b9bb18fdfae45a10f1150a3710c11c4210dee93769cc0298fbd6a0"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -925,6 +935,7 @@ dependencies = [
  "jiff",
  "libc",
  "log",
+ "memsafe",
  "nanoid",
  "num",
  "rand",
