@@ -15,6 +15,7 @@ hkdf = { version = "0.12.4", features = ["std"] }
 jiff = { version = "0.2.19", default-features = false, features = ["perf-inline", "std", "tz-system"] }
 libc = "0.2.155"
 log = "0.4.27"
+memsafe = "1.0.5"
 nanoid = "0.4.0"
 num = { version = "0.4.3", features = ["rand"] }
 rand = "0.8.5"

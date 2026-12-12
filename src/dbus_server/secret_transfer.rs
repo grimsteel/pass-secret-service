@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use aes::{
     cipher::{
@@ -8,6 +8,7 @@ use aes::{
     Aes128,
 };
 use hkdf::Hkdf;
+use memsafe::Secret as ProtectedSecret;
 use num::{bigint::RandBigInt, BigUint, FromPrimitive};
 use rand::{prelude::*, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -90,10 +91,8 @@ type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
 pub struct DhIetf1024Sha256Aes128CbcPkcs7Transfer {
-    // our private key
-    server_priv: BigUint,
-    // shared aes key
-    shared_key: GenericArray<u8, U16>,
+    server_public_key: Vec<u8>,
+    shared_key: Mutex<ProtectedSecret<16>>,
 }
 
 impl DhIetf1024Sha256Aes128CbcPkcs7Transfer {
@@ -112,26 +111,31 @@ impl DhIetf1024Sha256Aes128CbcPkcs7Transfer {
 
         // no salt
         let hk = Hkdf::<Sha256>::new(None, &shared_secret[..]);
-        let mut okm = [0; 16];
-        // empty info
-        hk.expand(&[], &mut okm)
-            .map_err(|_| Error::EncryptionError("Invalid length"))?;
-
-        let aes_key = GenericArray::clone_from_slice(&okm);
+        let mut expanded = Ok(());
+        let shared_key = ProtectedSecret::new_with(|buffer| expanded = hk.expand(&[], buffer))
+            .map_err(|_| Error::EncryptionError("Could not protect the session key"))?;
+        expanded.map_err(|_| Error::EncryptionError("Invalid length"))?;
 
         Ok(Self {
-            server_priv: priv_key,
-            shared_key: aes_key,
+            server_public_key: to_bytes_be_padded(&TWO.modpow(&priv_key, dh_prime), DH_PRIME_BYTES),
+            shared_key: Mutex::new(shared_key),
         })
     }
 
     /// Returns the big endian encoded public key, zero-padded to the prime length.
     pub fn get_pub_key(&self) -> Vec<u8> {
-        // 2 ^ priv_key % dh_prime
-        to_bytes_be_padded(
-            &TWO.modpow(&self.server_priv, &DH_SECOND_OAKLEY_PRIME),
-            DH_PRIME_BYTES,
-        )
+        self.server_public_key.clone()
+    }
+
+    fn with_key<T>(&self, use_key: impl FnOnce(&GenericArray<u8, U16>) -> T) -> Result<T> {
+        let mut storage = self
+            .shared_key
+            .lock()
+            .map_err(|_| Error::EncryptionError("Could not access the session key"))?;
+        let key = storage
+            .read()
+            .map_err(|_| Error::EncryptionError("Could not access the session key"))?;
+        Ok(use_key(GenericArray::from_slice(&*key)))
     }
 }
 
@@ -140,9 +144,9 @@ impl SessionTransfer for DhIetf1024Sha256Aes128CbcPkcs7Transfer {
         // client provides the IV
         let iv = GenericArray::from_slice(&secret.parameters[..]);
 
-        Ok(Aes128CbcDec::new(&self.shared_key, &iv)
+        self.with_key(|key| Aes128CbcDec::new(key, iv))?
             .decrypt_padded_vec_mut::<Pkcs7>(&secret.value[..])
-            .map_err(|_| Error::EncryptionError("AES Unpad Error"))?)
+            .map_err(|_| Error::EncryptionError("AES Unpad Error"))
     }
 
     fn encrypt(&self, value: Vec<u8>, session: OwnedObjectPath) -> Result<Secret> {
@@ -150,7 +154,8 @@ impl SessionTransfer for DhIetf1024Sha256Aes128CbcPkcs7Transfer {
         let mut iv = [0; 16];
         OsRng.fill_bytes(&mut iv);
 
-        let encrypted_secret = Aes128CbcEnc::new(&self.shared_key, GenericArray::from_slice(&iv))
+        let encrypted_secret = self
+            .with_key(|key| Aes128CbcEnc::new(key, GenericArray::from_slice(&iv)))?
             .encrypt_padded_vec_mut::<Pkcs7>(&value[..]);
 
         Ok(Secret {
@@ -166,6 +171,43 @@ impl SessionTransfer for DhIetf1024Sha256Aes128CbcPkcs7Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_session_matches_a_fixture_peer() {
+        let peer_private = BigUint::from(7u8);
+        let peer_public = TWO.modpow(&peer_private, &DH_SECOND_OAKLEY_PRIME);
+        let transfer = DhIetf1024Sha256Aes128CbcPkcs7Transfer::new(&peer_public.to_bytes_be())
+            .expect("session");
+        let public = transfer.get_pub_key();
+        assert_eq!(public.len(), DH_PRIME_BYTES);
+        assert_eq!(transfer.get_pub_key(), public);
+        let server_public = BigUint::from_bytes_be(&public);
+        let shared = server_public.modpow(&peer_private, &DH_SECOND_OAKLEY_PRIME);
+        let bytes = to_bytes_be_padded(&shared, DH_PRIME_BYTES);
+        let mut key = [0u8; 16];
+        Hkdf::<Sha256>::new(None, &bytes)
+            .expand(&[], &mut key)
+            .expect("fixture key");
+        let path = OwnedObjectPath::try_from("/fixture").expect("fixture path");
+        let plaintext = b"fixture only";
+        let secret = transfer.encrypt(plaintext.to_vec(), path).expect("encrypt");
+        let iv = GenericArray::from_slice(&secret.parameters);
+        let peer_plaintext = Aes128CbcDec::new(GenericArray::from_slice(&key), iv)
+            .decrypt_padded_vec_mut::<Pkcs7>(&secret.value)
+            .expect("peer decrypt");
+        assert_eq!(peer_plaintext, plaintext);
+
+        let message_from_peer = b"reply from fixture";
+        let from_peer = Secret {
+            value: Aes128CbcEnc::new(GenericArray::from_slice(&key), iv)
+                .encrypt_padded_vec_mut::<Pkcs7>(message_from_peer),
+            ..secret
+        };
+        assert_eq!(
+            transfer.decrypt(from_peer).expect("daemon decrypt"),
+            message_from_peer
+        );
+    }
 
     #[test]
     fn pad_preserves_full_width_value() {
